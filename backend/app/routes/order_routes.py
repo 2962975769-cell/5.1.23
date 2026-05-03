@@ -146,6 +146,23 @@ def create_expired_food_order(user_id, data):
     if expired_food['status'] != 'available':
         return jsonify(format_response(message='该餐食已被领取', code=400)), 400
     
+    delivery_type = data.get('delivery_type', 'self_pickup')
+    allowed_delivery_types = ['self_pickup', 'volunteer_delivery']
+    
+    if delivery_type not in allowed_delivery_types:
+        return jsonify(format_response(
+            message=f'配送类型不支持，仅允许: {", ".join(allowed_delivery_types)}', 
+            code=400
+        )), 400
+    
+    if delivery_type == 'volunteer_delivery':
+        user = db.users.find_one({'_id': ObjectId(user_id)})
+        if not user or not user.get('is_volunteer', False):
+            return jsonify(format_response(
+                message='您不是志愿者，无法使用志愿者配送服务', 
+                code=403
+            )), 403
+    
     merchant = db.merchants.find_one({'_id': ObjectId(expired_food['merchant_id'])})
     
     order = {
@@ -168,7 +185,7 @@ def create_expired_food_order(user_id, data):
         'longitude': expired_food['longitude'],
         'status': 'pending_payment',
         'payment_status': 'unpaid',
-        'delivery_type': data.get('delivery_type', 'self_pickup'),
+        'delivery_type': delivery_type,
         'created_at': datetime.now(timezone.utc),
         'updated_at': datetime.now(timezone.utc)
     }
@@ -333,13 +350,136 @@ def optimize_route():
         return jsonify(format_response(message='缺少位置数据', code=400)), 400
     
     locations = data['locations']
-    if len(locations) < 2:
-        return jsonify(format_response(locations, '位置数量不足，无需优化')), 200
+    if not isinstance(locations, list):
+        return jsonify(format_response(message='位置数据必须是数组格式', code=400)), 400
     
-    optimized_path = optimize_delivery_path(locations)
+    if len(locations) < 2:
+        return jsonify(format_response({
+            'original': locations,
+            'optimized': locations,
+            'total_distance': 0,
+            'segments': []
+        }, '位置数量不足，无需优化')), 200
+    
+    for i, loc in enumerate(locations):
+        if 'latitude' not in loc or 'longitude' not in loc:
+            return jsonify(format_response(
+                message=f'第{i+1}个位置缺少latitude或longitude字段', 
+                code=400
+            )), 400
+        
+        try:
+            float(loc['latitude'])
+            float(loc['longitude'])
+        except (TypeError, ValueError):
+            return jsonify(format_response(
+                message=f'第{i+1}个位置的latitude或longitude不是有效数字', 
+                code=400
+            )), 400
+    
+    optimized_result = optimize_delivery_path_with_details(locations)
     
     return jsonify(format_response({
         'original': locations,
-        'optimized': optimized_path,
-        'path_order': [i for i, loc in enumerate(optimized_path)]
+        'original_total_distance': optimized_result['original_total_distance'],
+        'optimized': optimized_result['optimized_path'],
+        'optimized_total_distance': optimized_result['optimized_total_distance'],
+        'distance_saved': optimized_result['distance_saved'],
+        'segments': optimized_result['segments'],
+        'original_indices': optimized_result['original_indices']
     }, '路径优化完成')), 200
+
+def optimize_delivery_path_with_details(locations):
+    if len(locations) <= 1:
+        return {
+            'optimized_path': locations,
+            'original_total_distance': 0,
+            'optimized_total_distance': 0,
+            'distance_saved': 0,
+            'segments': [],
+            'original_indices': list(range(len(locations)))
+        }
+    
+    original_total = calculate_total_path_distance(locations)
+    
+    from app.utils.helpers import calculate_distance
+    
+    optimized = []
+    path_indices = []
+    segments = []
+    remaining = locations.copy()
+    remaining_indices = list(range(len(locations)))
+    
+    start_idx = 0
+    current = remaining.pop(start_idx)
+    current_original_idx = remaining_indices.pop(start_idx)
+    optimized.append(current)
+    path_indices.append(current_original_idx)
+    
+    while remaining:
+        nearest_idx = None
+        min_dist = float('inf')
+        
+        for i, loc in enumerate(remaining):
+            dist = calculate_distance(
+                current['latitude'], current['longitude'],
+                loc['latitude'], loc['longitude']
+            )
+            if dist < min_dist:
+                min_dist = dist
+                nearest_idx = i
+        
+        if nearest_idx is not None:
+            next_loc = remaining.pop(nearest_idx)
+            next_original_idx = remaining_indices.pop(nearest_idx)
+            
+            segments.append({
+                'from': {
+                    'index': current_original_idx,
+                    'latitude': current['latitude'],
+                    'longitude': current['longitude']
+                },
+                'to': {
+                    'index': next_original_idx,
+                    'latitude': next_loc['latitude'],
+                    'longitude': next_loc['longitude']
+                },
+                'distance_km': round(min_dist, 4),
+                'distance_text': format_distance_text(min_dist)
+            })
+            
+            optimized.append(next_loc)
+            path_indices.append(next_original_idx)
+            current = next_loc
+            current_original_idx = next_original_idx
+    
+    optimized_total = calculate_total_path_distance(optimized)
+    
+    return {
+        'optimized_path': optimized,
+        'original_total_distance': round(original_total, 4),
+        'optimized_total_distance': round(optimized_total, 4),
+        'distance_saved': round(original_total - optimized_total, 4),
+        'segments': segments,
+        'original_indices': path_indices
+    }
+
+def calculate_total_path_distance(locations):
+    if len(locations) <= 1:
+        return 0
+    
+    from app.utils.helpers import calculate_distance
+    
+    total = 0
+    for i in range(len(locations) - 1):
+        total += calculate_distance(
+            locations[i]['latitude'], locations[i]['longitude'],
+            locations[i+1]['latitude'], locations[i+1]['longitude']
+        )
+    return total
+
+def format_distance_text(distance_km):
+    if distance_km < 1:
+        return f'{distance_km * 1000:.0f}米'
+    else:
+        return f'{distance_km:.2f}公里'
